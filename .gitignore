@@ -1,0 +1,9 @@
+﻿.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.aiwbenc
