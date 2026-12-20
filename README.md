@@ -379,7 +379,7 @@ See [SECURITY.md](SECURITY.md) for the STRIDE threat summary, OWASP-aligned cont
 
 ## 20. License
 
-No open-source `LICENSE` file has been added to this repository yet. All rights remain reserved by the author until a license (for example, MIT or Apache 2.0) is explicitly chosen and committed.
+This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details. Copyright (c) 2026 Tarunya Ray.
 
 ---
 
