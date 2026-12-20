@@ -1,9 +1,48 @@
-﻿.venv/
+﻿# Python & virtual environments
+.venv/
+venv/
+env/
 __pycache__/
 *.pyc
 *.pyo
-*.log
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+*.spec
+
+# Databases, logs & encrypted backups
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.db
+*.log
 *.aiwbenc
+
+# Environment & secrets (never commit real credentials)
+.env
+*.env
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+secrets.*
+credentials.*
+
+# Runtime / generated / temporary artifacts
+Research/runs/
+*.tmp
+*.bak
+
+# IDE & OS clutter
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
