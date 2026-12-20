@@ -36,6 +36,11 @@ from app.core.memory_manager import MEMORY_TYPES, MemoryManager
 from app.core.model_manager import ModelLifecycleManager
 from app.core.task_manager import TaskManager
 from app.ollama_client import OllamaClient
+from app.providers.base import ModelProfile, ProviderRegistry
+from app.providers.ollama_provider import OllamaProvider
+from app.providers.registry import ModelRegistry
+from app.providers.scanner import scan_and_verify_model
+from app.providers.stubs import LMStudioProvider, LlamaCppProvider, LocalAIProvider
 from app.storage import WorkbenchDB
 from app.ui.widgets import format_bytes, open_path_os, reveal_in_explorer
 
@@ -47,6 +52,7 @@ class ModelManagerPage(QWidget):
         models_mgr: ModelLifecycleManager,
         tasks: TaskManager,
         on_models_changed: Callable[[List[str]], None],
+        db: Optional[WorkbenchDB] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -54,6 +60,14 @@ class ModelManagerPage(QWidget):
         self.models_mgr = models_mgr
         self.tasks = tasks
         self.on_models_changed = on_models_changed
+        self.db = db or WorkbenchDB()
+        self.provider = OllamaProvider(settings)
+        self.provider_reg = ProviderRegistry()
+        self.provider_reg.register(self.provider, make_active=True)
+        self.provider_reg.register(LlamaCppProvider())
+        self.provider_reg.register(LMStudioProvider())
+        self.provider_reg.register(LocalAIProvider())
+        self.registry = ModelRegistry(self.db)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -62,40 +76,68 @@ class ModelManagerPage(QWidget):
         lay.setSpacing(10)
 
         hdr = QHBoxLayout()
-        t = QLabel("Model Lifecycle Manager (Single-Model Policy)")
+        t = QLabel("Universal Model Registry & Provider Manager (V4)")
         t.setObjectName("pageTitle")
         hdr.addWidget(t)
         hdr.addStretch()
+        b_reg = QPushButton("+ Register Model")
+        b_reg.clicked.connect(self._register_custom)
         sb = QPushButton("Start Ollama")
         sb.setObjectName("accent")
         sb.clicked.connect(self._start_ollama)
         rb = QPushButton("Refresh (Async)")
         rb.clicked.connect(self.refresh)
+        hdr.addWidget(b_reg)
         hdr.addWidget(sb)
         hdr.addWidget(rb)
         lay.addLayout(hdr)
 
-        self.status_lbl = QLabel("Probing local Ollama lifecycle status...")
+        flt = QHBoxLayout()
+        flt.addWidget(QLabel("Family:"))
+        self.fam_filter = QComboBox()
+        self.fam_filter.addItems(["All", "gemma4", "qwen35", "qwen2", "deepseek-r1", "gpt-oss", "embeddinggemma", "embeddinggemma2", "nomic-bert"])
+        self.fam_filter.currentTextChanged.connect(self._render_registry)
+        flt.addWidget(self.fam_filter)
+        flt.addWidget(QLabel("Capability:"))
+        self.cap_filter = QComboBox()
+        self.cap_filter.addItems(["All", "Reasoning", "Coding", "Vision", "Embedding", "Multimodal"])
+        self.cap_filter.currentTextChanged.connect(self._render_registry)
+        flt.addWidget(self.cap_filter)
+        self.inst_only_chk = QCheckBox("Installed only")
+        self.inst_only_chk.toggled.connect(self._render_registry)
+        flt.addWidget(self.inst_only_chk)
+        flt.addStretch()
+        prov_lbl = QLabel("Providers: Ollama (ACTIVE) | llama.cpp / LM Studio / LocalAI (inactive stubs)")
+        prov_lbl.setObjectName("muted")
+        flt.addWidget(prov_lbl)
+        lay.addLayout(flt)
+
+        self.status_lbl = QLabel("Probing local providers & registry...")
         self.status_lbl.setObjectName("muted")
         self.status_lbl.setWordWrap(True)
         lay.addWidget(self.status_lbl)
 
-        self.tbl = QTableWidget(0, 4)
-        self.tbl.setHorizontalHeaderLabels(["Model Tag", "Size", "Role / Status", "Modified"])
+        self.tbl = QTableWidget(0, 7)
+        self.tbl.setHorizontalHeaderLabels(["Model Tag", "Family / Params", "Size / Est. RAM", "Ctx (Win / Cfg)", "Status", "Verification", "Modalities / Notes"])
         self.tbl.horizontalHeader().setStretchLastSection(True)
         self.tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         lay.addWidget(self.tbl, 1)
 
         act = QHBoxLayout()
-        b_gen = QPushButton("Set General Default")
+        b_insp = QPushButton("Inspect")
+        b_insp.clicked.connect(self._inspect_selected)
+        b_ver = QPushButton("Verify Capabilities")
+        b_ver.setObjectName("accent")
+        b_ver.clicked.connect(self._verify_selected)
+        b_gen = QPushButton("Set General")
         b_gen.clicked.connect(lambda: self._set_default("general"))
-        b_cod = QPushButton("Set Coding Default")
+        b_cod = QPushButton("Set Coding")
         b_cod.clicked.connect(lambda: self._set_default("coding"))
-        b_unl = QPushButton("Unload Selected")
+        b_unl = QPushButton("Unload")
         b_unl.clicked.connect(self._unload_async)
         b_unl_all = QPushButton("Unload All")
         b_unl_all.clicked.connect(lambda: self._unload_async(all_models=True))
-        for b in (b_gen, b_cod, b_unl, b_unl_all):
+        for b in (b_insp, b_ver, b_gen, b_cod, b_unl, b_unl_all):
             act.addWidget(b)
         act.addStretch()
         lay.addLayout(act)
@@ -146,13 +188,20 @@ class ModelManagerPage(QWidget):
         )
 
     def _pull_approved(self) -> None:
-        tag = self.pull_edit.text().strip()
+        tag = self.pull_edit.text().strip() or (self._selected_tag() or "")
         if not tag:
             return
-        if ":cloud" in tag.lower():
-            QMessageBox.warning(self, "Blocked", "':cloud' tags are blocked — only free offline local models are allowed.")
+        policy = self.registry.assess_download_policy(tag, self.settings)
+        if not policy["allowed_with_approval"]:
+            QMessageBox.warning(self, "Pre-Download Policy Blocked", "\n".join(policy["blockers"]))
             return
-        if QMessageBox.question(self, "Approve Model Pull", f"Download '{tag}' into {self.settings.ollama_models_dir}?") != QMessageBox.StandardButton.Yes:
+        warn_txt = ("\n\nWARNINGS:\n" + "\n".join(policy["warnings"])) if policy["warnings"] else ""
+        if QMessageBox.question(
+            self,
+            "10-Point Pre-Download Check — Approve?",
+            f"Download local model '{tag}' to {self.settings.ollama_models_dir}?\n"
+            f"Checks: {len(policy['checks'])} passed.{warn_txt}",
+        ) != QMessageBox.StandardButton.Yes:
             return
         self.pull_btn.setEnabled(False)
         client = OllamaClient(self.settings)
@@ -174,42 +223,92 @@ class ModelManagerPage(QWidget):
             on_error=lambda e: (self.pull_btn.setEnabled(True), self.log_lbl.setText(f"[PULL ERROR] {e}")),
         )
 
+    def _register_custom(self) -> None:
+        mid, ok = QInputDialog.getText(self, "Register Future Model", "Model tag (e.g. llama4:8b):")
+        if not ok or not mid.strip():
+            return
+        fam, _ = QInputDialog.getText(self, "Model Family", "Family:", text="custom")
+        is_cld = (":cloud" in mid.lower()) or ("-cloud" in mid.lower())
+        self.registry.upsert(ModelProfile(model_id=mid.strip(), model_name=mid.strip(), model_family=fam.strip() or "custom", is_cloud=is_cld, notes="User-registered future model (zero code changes)."))
+        self._render_registry()
+
+    def _inspect_selected(self) -> None:
+        tag = self._selected_tag()
+        if not tag:
+            return
+        p = self.registry.get(tag)
+        caps = self.registry.get_capabilities(tag)
+        if p:
+            import json
+            QMessageBox.information(self, f"Inspect: {tag}", json.dumps({"profile": p.to_dict(), "verified_capabilities": caps}, indent=2)[:3000])
+
+    def _verify_selected(self) -> None:
+        tag = self._selected_tag()
+        if not tag:
+            return
+        self.log_lbl.setText(f"Running live API capability scan on '{tag}'...")
+        self.tasks.submit(
+            f"Verify {tag}",
+            lambda _t, _p: scan_and_verify_model(tag, self.provider, self.registry, run_live_tests=True),
+            on_done=lambda r: (self.log_lbl.setText(f"Verify '{tag}': {r.get('evidence', r.get('error',''))}"), self._render_registry()),
+            on_error=lambda e: self.log_lbl.setText(f"[VERIFY ERROR] {e}"),
+        )
+
+    def _render_registry(self) -> None:
+        profs = self.registry.list_all(
+            family=self.fam_filter.currentText(),
+            capability=self.cap_filter.currentText(),
+            installed_only=self.inst_only_chk.isChecked(),
+        )
+        self.tbl.setRowCount(len(profs))
+        for r, p in enumerate(profs):
+            st_parts = []
+            if p.is_cloud:
+                st_parts.append("CLOUD-ONLY (BLOCKED)")
+            elif p.is_installed:
+                st_parts.append("Installed")
+            else:
+                st_parts.append("Candidate")
+            if p.model_id == self.settings.default_general_model:
+                st_parts.append("Gen")
+            if p.model_id == self.settings.default_coding_model:
+                st_parts.append("Code")
+            self.tbl.setItem(r, 0, QTableWidgetItem(p.model_id))
+            self.tbl.setItem(r, 1, QTableWidgetItem(f"{p.model_family} / {p.parameter_size}"))
+            self.tbl.setItem(r, 2, QTableWidgetItem(f"{p.download_size_gb:.2f} GB / ~{p.estimated_ram_gb:.1f} GB"))
+            self.tbl.setItem(r, 3, QTableWidgetItem(f"{p.context_window} / {p.configured_context_length}"))
+            self.tbl.setItem(r, 4, QTableWidgetItem(", ".join(st_parts)))
+            self.tbl.setItem(r, 5, QTableWidgetItem(p.verification_status))
+            self.tbl.setItem(r, 6, QTableWidgetItem(f"{','.join(p.input_modalities)} — {p.notes}"))
+
     def refresh(self) -> None:
+        self._render_registry()
         self.tasks.submit(
             "Probe Ollama Models",
-            lambda _t, _p: self.models_mgr.probe_status(),
+            lambda _t, _p: self._probe_and_sync(),
             on_done=self._apply_probe,
             on_error=lambda e: self.status_lbl.setText(f"[ERROR] {e}"),
         )
 
+    def _probe_and_sync(self) -> Dict[str, Any]:
+        st = self.models_mgr.probe_status()
+        if st.get("online"):
+            self.registry.sync_installed_from_provider(self.provider)
+        return st
+
     def _apply_probe(self, st: Dict[str, Any]) -> None:
         if not st["online"]:
-            self.status_lbl.setText(f"OFFLINE — {st['error']}")
-            self.tbl.setRowCount(0)
+            self.status_lbl.setText(f"OFFLINE — {st['error']} (showing cached Model Registry)")
+            self._render_registry()
             return
-        models = st["models"]
-        running = {m.get("name", "") for m in st["running"]}
         adap = st["adaptive"]
         gpu = st["system"].get("gpu") or {}
         gpu_txt = f"VRAM {gpu.get('vram_free_mb',0)} MiB free" if gpu.get("available") else "GPU N/A"
         self.status_lbl.setText(
-            f"ONLINE (Ollama {st['version']}) • {len(models)} model(s) • {gpu_txt} • "
+            f"ONLINE (Ollama {st['version']}) • {len(st['models'])} installed • {gpu_txt} • "
             f"RAM {st['system']['ram_free_gb']} GB free • Adaptive tier: {adap['tier']} (num_ctx={adap['num_ctx']})"
         )
-        self.tbl.setRowCount(len(models))
-        for r, m in enumerate(models):
-            tag = m.get("name", "")
-            roles = []
-            if tag == self.settings.default_general_model:
-                roles.append("General Default")
-            if tag == self.settings.default_coding_model:
-                roles.append("Coding Default")
-            if tag in running:
-                roles.append("LOADED")
-            self.tbl.setItem(r, 0, QTableWidgetItem(tag))
-            self.tbl.setItem(r, 1, QTableWidgetItem(format_bytes(int(m.get("size") or 0))))
-            self.tbl.setItem(r, 2, QTableWidgetItem(", ".join(roles) or "Installed (Offline)"))
-            self.tbl.setItem(r, 3, QTableWidgetItem(str(m.get("modified_at", ""))[:19]))
+        self._render_registry()
         self.on_models_changed(st["model_names"])
 
 

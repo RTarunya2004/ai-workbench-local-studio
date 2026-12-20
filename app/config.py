@@ -15,7 +15,7 @@ from typing import Dict, Optional
 from urllib.parse import urlparse
 
 APP_NAME = "AI Workbench — Local AI Studio"
-APP_VERSION = "2.0.0"
+APP_VERSION = "4.0.0"
 
 WORKSPACE_ROOT = Path(r"D:\AI-Workspace")
 CONTROL_CENTER = WORKSPACE_ROOT / "00_Control_Center"

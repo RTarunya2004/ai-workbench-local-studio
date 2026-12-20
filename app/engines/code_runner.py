@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from app.config import CODE_DIR, GENERATED_ROOT, TEMP_DIR, configure_runtime_env, ensure_within_root, find_tool_binary
+from app.core.sandbox_win import run_in_windows_job
 
 BLOCKED_PATTERNS = [
     r"\bformat\s+[a-z]:",
@@ -76,23 +77,7 @@ def run_approved_code(
         script = target_dir / "_approved_run_tmp.py"
         script.write_text(code, encoding="utf-8")
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", str(script)],
-                cwd=str(target_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            return {
-                "ok": proc.returncode == 0,
-                "exit_code": proc.returncode,
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-                "script_path": str(script),
-            }
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "exit_code": -2, "stdout": "", "stderr": f"Timed out after {timeout_sec}s."}
+            return run_in_windows_job([sys.executable, "-I", str(script)], cwd=target_dir, env=env, timeout_sec=timeout_sec, max_memory_mb=512, max_processes=4) | {"script_path": str(script)}
         finally:
             script.unlink(missing_ok=True)
 

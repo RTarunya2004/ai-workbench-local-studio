@@ -549,3 +549,60 @@ class LocalRAGEngine:
             if any(expected in r["content"].lower() for r in res):
                 hits += 1
         return {"hit_rate": round(hits / len(qa_pairs), 3), "hits": hits, "total": len(qa_pairs)}
+
+    def migrate_embedding_collection(self, new_embed_provider) -> Dict[str, Any]:
+        """Safe incremental embedding index migration (preserves old vectors & provides rollback pointer)."""
+        from datetime import datetime
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        new_model = f"{new_embed_provider.provider_id}:{new_embed_provider.model_name}"
+        new_col_id = f"col_{re.sub(r'[^a-z0-9_]+', '_', new_model.lower())}_{ts}"
+
+        with self.db._connect() as conn:
+            prev_row = conn.execute("SELECT collection_id FROM vector_collections WHERE is_active=1 LIMIT 1").fetchone()
+            prev_col = prev_row["collection_id"] if prev_row else "legacy_mixed"
+            chunks = conn.execute("SELECT id, content FROM document_chunks ORDER BY id ASC").fetchall()
+
+        if not chunks:
+            return {"ok": True, "collection_id": new_col_id, "migrated_chunks": 0, "status": "empty"}
+
+        texts = [str(r["content"]) for r in chunks]
+        vecs = new_embed_provider.embed_batch(texts, batch_size=8)
+        dim = len(vecs[0]) if vecs else 0
+        if dim <= 0 or len(vecs) != len(chunks):
+            raise RuntimeError("Embedding migration failed validation (count or dimension mismatch).")
+
+        # Save new vector collection snapshot table without destroying previous collection metadata
+        with self.db._connect() as conn:
+            conn.execute(
+                """INSERT INTO vector_collections(collection_id, embedding_model, dimension, chunk_count, is_active, previous_collection, status, created_at)
+                   VALUES (?, ?, ?, ?, 0, ?, 'validating', ?)""",
+                (new_col_id, new_model, dim, len(chunks), prev_col, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            )
+            conn.execute(f"CREATE TABLE IF NOT EXISTS [{new_col_id}] (chunk_id INTEGER PRIMARY KEY, embedding_blob BLOB NOT NULL)")
+            for row, vec in zip(chunks, vecs):
+                arr = np.asarray(vec, dtype=np.float32)
+                conn.execute(f"INSERT OR REPLACE INTO [{new_col_id}](chunk_id, embedding_blob) VALUES (?, ?)", (int(row["id"]), arr.tobytes()))
+            # Validate count matches 100% before switching active pointer!
+            cnt = int(conn.execute(f"SELECT COUNT(*) FROM [{new_col_id}]").fetchone()[0])
+            if cnt != len(chunks):
+                conn.execute("UPDATE vector_collections SET status='failed' WHERE collection_id=?", (new_col_id,))
+                raise RuntimeError(f"Validation mismatch: expected {len(chunks)} vectors, got {cnt}.")
+            conn.execute("UPDATE vector_collections SET is_active=0")
+            conn.execute("UPDATE vector_collections SET is_active=1, status='active' WHERE collection_id=?", (new_col_id,))
+        self.db.log_audit("INFO", "rag_migration", f"Validated & activated vector collection '{new_col_id}' ({len(chunks)} chunks, dim={dim}, prev='{prev_col}').")
+        return {"ok": True, "collection_id": new_col_id, "previous_collection": prev_col, "migrated_chunks": len(chunks), "dimension": dim, "model": new_model}
+
+    def list_vector_collections(self) -> List[Dict[str, Any]]:
+        with self.db._connect() as conn:
+            rows = conn.execute("SELECT * FROM vector_collections ORDER BY created_at DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def rollback_vector_collection(self, collection_id: str) -> Dict[str, Any]:
+        with self.db._connect() as conn:
+            row = conn.execute("SELECT previous_collection FROM vector_collections WHERE collection_id=?", (collection_id,)).fetchone()
+            if not row or not row["previous_collection"]:
+                raise ValueError("No rollback collection available.")
+            prev = row["previous_collection"]
+            conn.execute("UPDATE vector_collections SET is_active=0")
+            conn.execute("UPDATE vector_collections SET is_active=1 WHERE collection_id=?", (prev,))
+        return {"ok": True, "active_collection": prev}

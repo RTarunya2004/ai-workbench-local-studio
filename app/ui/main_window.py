@@ -203,7 +203,7 @@ class MainWindow(QMainWindow):
         self.word_page = WordPage(self.settings, self.db, self.tasks, self.perf)
         self.pdf_page = PdfPage(self.settings, self.db, self.tasks, self.perf)
         self.files_page = FileManagerPage(self.settings, self.db)
-        self.models_page = ModelManagerPage(self.settings, self.models_mgr, self.tasks, self._sync_all_models)
+        self.models_page = ModelManagerPage(self.settings, self.models_mgr, self.tasks, self._sync_all_models, db=self.db)
         self.history_page = TaskHistoryPage(self.db)
         self.settings_page = SettingsPage(self.settings, self.memory, self._on_settings_saved)
         self.security_page = SecurityCenterPage(self.settings, self.db, self.tasks)

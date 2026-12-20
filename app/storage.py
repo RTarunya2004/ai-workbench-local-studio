@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from app.config import BACKUPS_DIR, DB_PATH, ensure_directories
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 
 def _now() -> str:
@@ -56,6 +56,12 @@ class WorkbenchDB:
             if self.db_path.exists() and self.db_path.stat().st_size > 0:
                 self.create_backup(label="pre_v2_migration")
             self._apply_v2()
+            current_v = 2
+
+        if current_v < 3:
+            if self.db_path.exists() and self.db_path.stat().st_size > 0:
+                self.create_backup(label="pre_v3_v4_migration")
+            self._apply_v3()
 
     def _apply_v1(self) -> None:
         with self._connect() as conn:
@@ -270,6 +276,73 @@ class WorkbenchDB:
             )
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (2, 'V2.0 WAL, Tasks, Memory, RAG+FTS5, Skills, Tools, Permissions, Audit, Benchmarks', ?)",
+                (_now(),),
+            )
+
+    def _apply_v3(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS model_registry (
+                    model_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    model_family TEXT DEFAULT '',
+                    parameter_size TEXT DEFAULT '',
+                    quantization TEXT DEFAULT '',
+                    download_size_gb REAL DEFAULT 0.0,
+                    context_window INTEGER DEFAULT 4096,
+                    configured_ctx INTEGER DEFAULT 4096,
+                    is_cloud INTEGER DEFAULT 0,
+                    is_installed INTEGER DEFAULT 0,
+                    verification_status TEXT DEFAULT 'PENDING_VERIFICATION',
+                    profile_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS model_capabilities (
+                    model_id TEXT NOT NULL,
+                    capability TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    evidence TEXT DEFAULT '',
+                    tested_at TEXT NOT NULL,
+                    PRIMARY KEY (model_id, capability)
+                );
+                CREATE TABLE IF NOT EXISTS vector_collections (
+                    collection_id TEXT PRIMARY KEY,
+                    embedding_model TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    chunk_count INTEGER DEFAULT 0,
+                    is_active INTEGER DEFAULT 0,
+                    previous_collection TEXT DEFAULT '',
+                    status TEXT DEFAULT 'building',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS secret_refs (
+                    name TEXT PRIMARY KEY,
+                    cipher_b64 TEXT NOT NULL,
+                    backend TEXT DEFAULT 'windows_dpapi',
+                    description TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS security_register (
+                    threat_id TEXT PRIMARY KEY,
+                    stride_category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    mitigation TEXT NOT NULL,
+                    status TEXT DEFAULT 'mitigated',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS skill_hashes (
+                    skill_id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    approved_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (3, 'V4 Universal Model Registry, Capabilities, Vector Collections, DPAPI Secrets, Security Register, Skill Hashes', ?)",
                 (_now(),),
             )
 

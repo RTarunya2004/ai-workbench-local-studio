@@ -170,9 +170,30 @@ class SkillLibrary:
             return json.loads(row["spec_json"]) if row else None
 
     def set_approval(self, skill_id: str, status: str) -> None:
+        import hashlib
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self.db._connect() as conn:
             conn.execute("UPDATE skills SET approval_status=? WHERE skill_id=?", (status, skill_id))
+            if status == "approved":
+                row = conn.execute("SELECT version, skill_path FROM skills WHERE skill_id=?", (skill_id,)).fetchone()
+                if row and row["skill_path"] and Path(row["skill_path"]).exists():
+                    digest = hashlib.sha256(Path(row["skill_path"]).read_bytes()).hexdigest()
+                    conn.execute(
+                        "INSERT OR REPLACE INTO skill_hashes(skill_id, version, sha256, approved_at) VALUES (?, ?, ?, ?)",
+                        (skill_id, int(row["version"]), digest, ts),
+                    )
         self.db.log_audit("INFO", "skill", f"Skill '{skill_id}' approval changed to '{status}'.")
+
+    def verify_skill_integrity(self, skill_id: str) -> bool:
+        """Verify SHA-256 hash of an approved skill's SKILL.md to detect tampering."""
+        import hashlib
+        with self.db._connect() as conn:
+            hrow = conn.execute("SELECT sha256 FROM skill_hashes WHERE skill_id=?", (skill_id,)).fetchone()
+            srow = conn.execute("SELECT skill_path FROM skills WHERE skill_id=?", (skill_id,)).fetchone()
+        if not hrow or not srow or not srow["skill_path"] or not Path(srow["skill_path"]).exists():
+            return False
+        actual = hashlib.sha256(Path(srow["skill_path"]).read_bytes()).hexdigest()
+        return actual == hrow["sha256"]
 
     def set_enabled(self, skill_id: str, enabled: bool) -> None:
         with self.db._connect() as conn:
